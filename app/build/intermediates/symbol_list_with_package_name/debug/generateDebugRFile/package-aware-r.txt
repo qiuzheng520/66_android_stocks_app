@@ -56,6 +56,9 @@ string btn_open_log
 string btn_open_other
 string btn_quit
 string btn_share
+string captcha_cancel
+string captcha_hint
+string captcha_title
 string crash_detected_msg
 string crash_detected_title
 string crash_no_detail

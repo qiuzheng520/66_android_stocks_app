@@ -45,4 +45,8 @@
     <string name="crash_detected_title">检测到上次崩溃</string>
     <string name="crash_detected_msg">应用上次运行发生崩溃，是否查看日志？</string>
     <string name="crash_view_log">查看日志</string>
+    <!-- 人机验证 -->
+    <string name="captcha_title">需要人机验证</string>
+    <string name="captcha_hint">网站要求验证，请在下方完成验证，完成后会自动继续加载。</string>
+    <string name="captcha_cancel">取消</string>
 </resources>

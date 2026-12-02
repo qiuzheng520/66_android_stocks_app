@@ -15,7 +15,7 @@ android手机股市加密币行情应用
 - SearchView 本地搜索（按品种名称过滤，不发网络请求）
 - 列表 Item：名称、国旗（股市/币种按国家或地区显示）、现价、涨跌、涨跌幅，**红跌绿涨**
 - 点击 Item 用 WebView 打开品种详情页
-- OkHttp 异步请求（子线程回调）+ Jsoup 解析 HTML
+- 隐藏 WebView 真实渲染页面（自动通过 AWS WAF 挑战，必要时弹窗人机验证）+ Jsoup 解析 HTML
 - 请求限流（1.5s 最小间隔 + 每分钟 20 次配额）
 - 60 秒 LRU 内存缓存，命中缓存不发请求
 - 网络异常 / 限流 / 解析失败均有提示
@@ -28,8 +28,9 @@ android手机股市加密币行情应用
 app/src/main/java/com/example/stocks/
 ├── StocksApplication（Application：初始化日志与崩溃处理器）
 ├── model/     MarketCategory（分类枚举）、MarketItem（行情条目）
-├── net/       HttpClient（OkHttp 单例）、HtmlParser（Jsoup 解析）、
-│              QuoteRepository（缓存+限流+异步加载）、RateLimiter、MemoryCache
+├── net/       WebViewHtmlLoader（渲染页面/人机验证）、HtmlParser（Jsoup 解析）、
+│              QuoteRepository（缓存+限流+异步加载）、RateLimiter、MemoryCache、
+│              HttpClient（OkHttp 单例，保留备用）
 ├── utils/     NumberUtils（数字解析/格式化）、ColorUtils（涨跌配色）、
 │              AppLog（文件日志）、CrashHandler（崩溃捕获）、
 │              SearchQuery（搜索关键字）、ShareUtil（用其它应用打开/分享文件）
@@ -79,8 +80,13 @@ app/src/main/java/com/example/stocks/
 https://zh.tradingeconomics.com/{commodities|stocks|currencies|crypto|bonds}
 ```
 
+**注意**：网站现在把列表表格改成前端异步加载（`?partial=markets`），该接口受 AWS WAF 保护，
+直接用 OkHttp 只能拿到没有表格的空页面。因此 `WebViewHtmlLoader` 会用隐藏 WebView 真实打开列表页，
+等网站自己的 JS 把表格渲染到 `#te-markets-body` 后，再取出 `innerHTML` 交给 `HtmlParser`。
+若 WAF 要求人机验证，会弹出一个可见的 WebView 让用户手动完成验证。
+
 页面里每张行情表的 id 是随机的（`commodity-1019842321` 之类），不再有 `id="table"`，
-`HtmlParser` 改为按下面规则提取：
+`HtmlParser` 按下面规则提取（与之前一致）：
 
 1. 数据行：`tr[data-symbol]`（例如 `data-symbol="CL1:COM"`）；
 2. 名称与链接：`td.datatable-item-first` 里的 `<a>`（`<b>` 是名称，旁边 `<div>` 是单位）；
@@ -90,7 +96,7 @@ https://zh.tradingeconomics.com/{commodities|stocks|currencies|crypto|bonds}
 5. 找不到上述结构时，退回按单元格顺序解析（兼容旧版页面）。
 
 页面一旦改版（表格结构调整、加验证页、封禁 UA），列表会出现“解析失败，页面结构可能已改版”的提示，
-需要自行调整 `HtmlParser`；排查时可用应用内「日志」页导出抓到的 HTML 长度与 HTTP 状态码。
+需要自行调整 `HtmlParser`；排查时可用应用内「日志」页查看渲染长度与失败原因。
 
 ## 限流策略
 

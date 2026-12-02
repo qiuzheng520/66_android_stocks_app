@@ -55,6 +55,9 @@ int string btn_open_log 0x0
 int string btn_open_other 0x0
 int string btn_quit 0x0
 int string btn_share 0x0
+int string captcha_cancel 0x0
+int string captcha_hint 0x0
+int string captcha_title 0x0
 int string crash_detected_msg 0x0
 int string crash_detected_title 0x0
 int string crash_no_detail 0x0

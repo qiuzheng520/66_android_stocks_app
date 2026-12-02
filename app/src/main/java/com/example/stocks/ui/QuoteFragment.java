@@ -117,6 +117,16 @@ public class QuoteFragment extends Fragment implements SearchQuery.Listener {
     }
 
     @Override
+    public void onDestroyView() {
+        // 页面销毁时取消仍在进行的 WebView 加载，避免泄漏
+        if (category != null) {
+            QuoteRepository.get().cancel(category);
+        }
+        loading = false;
+        super.onDestroyView();
+    }
+
+    @Override
     public void onStart() {
         super.onStart();
         // 订阅搜索关键字
@@ -162,10 +172,11 @@ public class QuoteFragment extends Fragment implements SearchQuery.Listener {
 
         AppLog.i(TAG, "开始加载 " + category + (bypassCache ? "（强制刷新）" : ""));
 
-        QuoteRepository.get().load(category, bypassCache, new QuoteRepository.DataCallback() {
+        QuoteRepository.get().load(requireActivity(), category, bypassCache,
+                new QuoteRepository.DataCallback() {
             @Override
             public void onSuccess(List<MarketItem> items, boolean fromCache) {
-                if (!isAdded()) {
+                if (!isAdded() || getView() == null) {
                     return;
                 }
                 loading = false;
@@ -180,7 +191,7 @@ public class QuoteFragment extends Fragment implements SearchQuery.Listener {
 
             @Override
             public void onError(String message) {
-                if (!isAdded()) {
+                if (!isAdded() || getView() == null) {
                     return;
                 }
                 loading = false;

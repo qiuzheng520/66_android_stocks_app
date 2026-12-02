@@ -1,5 +1,7 @@
 package com.example.stocks.net;
 
+import android.app.Activity;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -7,23 +9,20 @@ import com.example.stocks.model.MarketCategory;
 import com.example.stocks.model.MarketItem;
 import com.example.stocks.utils.AppLog;
 
-import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-import okhttp3.Call;
-import okhttp3.Callback;
-import okhttp3.Response;
-import okhttp3.ResponseBody;
-
 /**
- * 行情数据仓库：缓存 + 限流 + 异步请求 + 子线程解析。
+ * 行情数据仓库：缓存 + 限流 + WebView 渲染 + 子线程解析。
  *
  * 调用流程：
  * 1. 非强制刷新时先查 60s 内存缓存，命中直接回主线程；
- * 2. 未命中则过限流器，被拦截时回“请求过于频繁”；
- * 3. OkHttp 异步请求（回调在子线程）；
+ * 2. 未命中则过限流器，按最小间隔排队；
+ * 3. 用 WebView 真实渲染列表页（网站已改为 JS 异步加载，且受 AWS WAF 保护），
+ *    取出渲染后的表格 HTML；必要时弹窗让用户完成人机验证；
  * 4. 在单线程执行器中用 Jsoup 解析 HTML；
  * 5. 写入缓存，切回主线程通知 UI。
  */
@@ -46,8 +45,10 @@ public class QuoteRepository {
             new MemoryCache<>(MemoryCache.DEFAULT_TTL_MS, 8); // 60s 缓存，最多 8 个分类
     private final RateLimiter rateLimiter = new RateLimiter();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    /** 解析放到独立子线程执行，避免阻塞 OkHttp 回调线程与主线程 */
+    /** 解析放到独立子线程执行，避免阻塞主线程 */
     private final ExecutorService parseExecutor = Executors.newSingleThreadExecutor();
+    /** 每个分类当前正在加载的 WebView，用于页面销毁时取消 */
+    private final Map<MarketCategory, WebViewHtmlLoader> activeLoaders = new HashMap<>();
 
     private QuoteRepository() {
     }
@@ -66,11 +67,13 @@ public class QuoteRepository {
     /**
      * 加载某个分类的行情。
      *
+     * @param activity    用于创建 WebView / 弹人机验证；需为存活的 Activity
      * @param bypassCache true=下拉刷新强制走网络；false=优先使用 60s 缓存
      * @param callback    结果回调（主线程）
      */
-    public void load(final MarketCategory category, boolean bypassCache, final DataCallback callback) {
-        if (category == null || callback == null) {
+    public void load(final Activity activity, final MarketCategory category,
+                     boolean bypassCache, final DataCallback callback) {
+        if (activity == null || category == null || callback == null) {
             return;
         }
 
@@ -95,89 +98,86 @@ public class QuoteRepository {
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    doRequest(category, callback);
+                    doRequest(activity, category, callback);
                 }
             }, delay);
             return;
         }
 
-        doRequest(category, callback);
+        doRequest(activity, category, callback);
     }
 
-    /** 真正发起请求（OkHttp 异步，回调在子线程） */
-    private void doRequest(final MarketCategory category, final DataCallback callback) {
-        final Call call = HttpClient.get().getClient().newCall(HttpClient.buildGet(category.getListUrl()));
-        call.enqueue(new Callback() {
+    /** 取消某个分类正在进行的加载（页面销毁时调用） */
+    public void cancel(MarketCategory category) {
+        if (category == null) {
+            return;
+        }
+        WebViewHtmlLoader loader = activeLoaders.remove(category);
+        if (loader != null) {
+            loader.cancel();
+        }
+    }
+
+    /** 用 WebView 渲染列表页，取回已渲染的表格 HTML 后到子线程解析 */
+    private void doRequest(final Activity activity, final MarketCategory category,
+                           final DataCallback callback) {
+        mainHandler.post(new Runnable() {
             @Override
-            public void onFailure(Call c, IOException e) {
-                if (c.isCanceled()) {
+            public void run() {
+                if (activity.isFinishing()
+                        || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1
+                        && activity.isDestroyed())) {
+                    postError(callback, "页面已关闭");
                     return;
                 }
-                AppLog.e(TAG, "请求失败 " + category + ": " + errMsg(e));
-                postError(callback, errMsg(e));
-            }
 
-            @Override
-            public void onResponse(Call c, Response response) {
-                try {
-                    if (!response.isSuccessful()) {
-                        AppLog.e(TAG, "HTTP 异常 " + category + " code=" + response.code()
-                                + " url=" + category.getListUrl());
-                        postError(callback, describeHttpError(response.code()));
-                        return;
-                    }
-                    ResponseBody body = response.body();
-                    final String html = body != null ? body.string() : "";
-                    final int statusCode = response.code();
-                    AppLog.i(TAG, "HTTP " + statusCode + " " + category
-                            + " 长度=" + html.length());
+                cancel(category);
+                final WebViewHtmlLoader loader = new WebViewHtmlLoader(activity);
+                activeLoaders.put(category, loader);
+                AppLog.i(TAG, "开始渲染 " + category.getListUrl());
 
-                    // 4) 子线程解析 HTML
-                    parseExecutor.execute(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                List<MarketItem> items = HtmlParser.parse(html, category);
-                                if (items.isEmpty()) {
-                                    // 页面结构变了（改版）或返回了验证页
-                                    AppLog.e(TAG, "解析失败 " + category + "（HTTP " + statusCode + "）");
-                                    postError(callback, "解析失败，页面结构可能已改版");
-                                    return;
-                                }
-                                cache.put(category.name(), items); // 5) 写入 60s 缓存
-                                mainHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        callback.onSuccess(items, false);
+                loader.load(category.getListUrl(), new WebViewHtmlLoader.Callback() {
+                    @Override
+                    public void onSuccess(String html) {
+                        activeLoaders.remove(category);
+                        AppLog.i(TAG, "渲染完成 " + category + " 长度=" + html.length());
+
+                        // 4) 子线程解析 HTML
+                        parseExecutor.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    List<MarketItem> items = HtmlParser.parse(html, category);
+                                    if (items.isEmpty()) {
+                                        // 页面结构变了（改版）或返回了验证页
+                                        AppLog.e(TAG, "解析失败 " + category);
+                                        postError(callback, "解析失败，页面结构可能已改版");
+                                        return;
                                     }
-                                });
-                            } catch (Exception e) {
-                                AppLog.e(TAG, "数据处理异常 " + category, e);
-                                postError(callback, "数据处理异常：" + errMsg(e));
+                                    cache.put(category.name(), items); // 5) 写入 60s 缓存
+                                    mainHandler.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            callback.onSuccess(items, false);
+                                        }
+                                    });
+                                } catch (Exception e) {
+                                    AppLog.e(TAG, "数据处理异常 " + category, e);
+                                    postError(callback, "数据处理异常：" + errMsg(e));
+                                }
                             }
-                        }
-                    });
-                } catch (IOException e) {
-                    postError(callback, errMsg(e));
-                } finally {
-                    response.close();
-                }
+                        });
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        activeLoaders.remove(category);
+                        AppLog.e(TAG, "加载失败 " + category + ": " + message);
+                        postError(callback, message);
+                    }
+                });
             }
         });
-    }
-
-    /** 把 HTTP 状态码翻译成对用户友好的提示 */
-    private static String describeHttpError(int code) {
-        if (code == 404) {
-            return "页面路径已变更（HTTP 404），网站改版了";
-        }
-        if (code == 403) {
-            return "访问被拒绝（HTTP 403），可能触发了反爬限制";
-        }
-        if (code == 429) {
-            return "请求过于频繁（HTTP 429），请稍后再试";
-        }
-        return "服务器返回 HTTP " + code;
     }
 
     /** 清空缓存，用于“全部刷新”之类场景 */
